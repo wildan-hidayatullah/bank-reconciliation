@@ -389,7 +389,8 @@ def export_excel(path_out, bank, book, book_match, book_unmatched, bank_unmatche
     ws.sheet_properties.pageSetUpPr.fitToPage = True
     ws["A1"] = "REKONSILIASI BANK TRINUSA GROUP"
     ws["A1"].font = TITLE_FONT
-    ws["A2"] = f"Periode: {min(b['date'] for b in bank)} s/d {max(b['date'] for b in bank)}  |  Dibuat dari: Rekening Koran (PDF) vs Histori Bank Accurate (Excel)"
+    _periode = f"{min(b['date'] for b in bank)} s/d {max(b['date'] for b in bank)}" if bank else "Periode: -"
+    ws["A2"] = f"Periode: {_periode}  |  Dibuat dari: Rekening Koran (PDF) vs Histori Bank Accurate (Excel)"
     ws["A2"].font = Font(italic=True, size=9, color="555555")
     ws.column_dimensions["A"].width = 42
     ws.column_dimensions["B"].width = 26
@@ -571,7 +572,11 @@ def run_rekonsiliasi(pdf_bytes, excel_bytes, tolerance=100):
     """Versi web: input bytes, output (excel_bytes_io, stats, preview_dict)"""
     import io
     bank, bank_open, bank_end, _, _ = parse_bni_pdf(pdf_bytes)
+    if not bank:
+        raise ValueError("PDF terbaca 0 transaksi. Parser pypdf tidak cocok dengan format koran ini, pakai PyMuPDF. Pastikan requirements.txt berisi PyMuPDF lalu Reboot.")
     book, book_open = parse_histori_bank(excel_bytes)
+    if not book:
+        raise ValueError("Excel terbaca 0 transaksi. Pastikan file adalah export Histori Bank Accurate dan kolomnya sama.")
     book_end = int(round(float(book[-1]["saldo"]))) if book else 0
     book_match, book_unmatched, bank_unmatched = reconcile(bank, book, tolerance=tolerance)
     out = io.BytesIO()
