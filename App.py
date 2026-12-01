@@ -460,31 +460,44 @@ def parse_bank_pdf(path_or_bytes):
     """Deteksi bank otomatis dari isi PDF, lalu pakai parser yang sesuai. Return + nama bank."""
     full = _get_pdf_text(path_or_bytes)
     low = full.lower()
-    # --- 4 bank baru: cek duluan karena penandanya bertabrakan dengan bank lama ---
-    # BRI: Laporan Transaksi Finansial / BPINDO / KCP BRI / Giro Special Rate
-    if "laporan transaksi finansial" in low or "statement of financial transaction" in low or "bpindo_" in low or "kcp bri" in low or "giro special rate" in low:
+    # PENTING: deteksi hanya dari KOP SURAT (3500 karakter pertama), bukan dari isi transaksi.
+    # Penyebab error sebelumnya: koran BNI UKK ada transfer ke "OCBC NISP" dan "BANK MANDIRI"
+    # sebagai lawan transaksi, sehingga kalau dicek di seluruh teks, file BNI salah dikira OCBC / Mandiri.
+    # Kop suratnya sendiri tidak mengandung nama bank lain, jadi aman dipakai untuk deteksi.
+    header = low[:3500]
+    # --- BNI: Posting Date + Effective Date + Transaction Description di kop surat ---
+    # BNI dan OCBC sama-sama punya "ACCOUNT STATEMENT" + "Ledger Balance", jadi tidak bisa dipakai.
+    # Pembeda BNI: ada Posting Date / Effective Date / DB/CR. OCBC tidak punya itu di kop surat.
+    if "posting date" in header and "effective date" in header:
+        txns, ledger, ending, td, tc = parse_bni_text(full)
+        return txns, ledger, ending, td, tc, "BNI"
+    # --- BRI: Giro Special Rate / Laporan Transaksi Finansial / KCP BRI di kop surat ---
+    if "laporan transaksi finansial" in header or "statement of financial transaction" in header or "bpindo_" in header or "kcp bri" in header or "giro special rate" in header:
         txns, opening, ending, td, tc = parse_bri_text(full)
         return txns, opening, ending, td, tc, "BRI"
-    # Bank Mega: BANK MEGA / operations-printing.bankmega / 10200016000240
-    if "bank mega" in low or "operations-printing.bankmega" in low or "10200016000240" in low:
+    # --- Bank Mega: BANK MEGA di kop surat, atau nomor rekeningnya 10200016000240 ---
+    if "bank mega" in header or "operations-printing.bankmega" in header or "10200016000240" in low:
         txns, opening, ending, td, tc = parse_mega_text(full)
         return txns, opening, ending, td, tc, "MEGA"
-    # OCBC: OCBC / 547800003493
-    if "ocbc" in low or "547800003493" in low:
+    # --- OCBC: nomor rekeningnya 547800003493, atau Available + Closing Balance di kop surat ---
+    # Jangan pakai kata "ocbc" saja di seluruh teks, karena bisa muncul sebagai lawan transaksi di bank lain.
+    if "547800003493" in low or ("available balance" in header and "closing balance" in header):
         txns, opening, ending, td, tc = parse_ocbc_text(full)
         return txns, opening, ending, td, tc, "OCBC"
-    # KB Bank: Catatan Mutasi Rekening Nasabah + KBstarbiz / 10000004293 / KCU PONDOK INDAH
-    if ("catatan mutasi rekening nasabah" in low and ("kbstarbiz" in low or "10000004293" in low)) or "kcu pondok indah" in low:
+    # --- KB Bank: Catatan Mutasi Rekening Nasabah + KBstarbiz / 10000004293 di kop surat ---
+    if ("catatan mutasi rekening nasabah" in header and ("kbstarbiz" in header or "10000004293" in header)) or "kcu pondok indah" in header or "10000004293" in low:
         txns, opening, ending, td, tc = parse_kb_text(full)
         return txns, opening, ending, td, tc, "KB"
-    if "kopra" in low or "mandiri" in low or "opening balance" in low:
+    # --- Mandiri: Kopra / Account Statement Summary di kop surat ---
+    # Jangan pakai kata "mandiri" saja di seluruh teks, karena bisa muncul sebagai lawan transaksi di bank lain.
+    if "kopra" in header or "account statement summary" in header or "opening balance" in header:
         txns, ledger, ending, td, tc = parse_mandiri_text(full)
         return txns, ledger, ending, td, tc, "MANDIRI"
-    if "rekening giro" in low or "no. rekening" in low or "bca" in low and "saldo awal" in low:
+    # --- BCA: Rekening Giro / No. Rekening di kop surat ---
+    if "rekening giro" in header or "no. rekening" in header or ("bca" in header and "saldo awal" in header):
         txns, opening, ending, td, tc = parse_bca_text(full)
         return txns, opening, ending, td, tc, "BCA"
     # Default BNI - pakai parser lama (butuh full text, jadi panggil parse_bni_text)
-    # parse_bni_pdf lama sudah baca ulang PDF, jadi di sini kita panggil versi text-nya
     txns, ledger, ending, td, tc = parse_bni_text(full)
     return txns, ledger, ending, td, tc, "BNI"
 
