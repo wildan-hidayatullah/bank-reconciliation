@@ -46,7 +46,15 @@ from datetime import datetime
 from collections import defaultdict, deque
 import itertools
 
-import pymupdf  # PyMuPDF
+try:
+    import pymupdf  # PyMuPDF
+    HAS_PYMUPDF = True
+except ImportError:
+    HAS_PYMUPDF = False
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        PdfReader = None
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
@@ -55,82 +63,27 @@ from openpyxl.utils import get_column_letter
 # ---------------------------------------------------------------- parsing Rekening Koran
 def parse_bni_pdf(path_or_bytes):
     # Terima path file atau bytes (untuk upload web)
-    if isinstance(path_or_bytes, (bytes, bytearray)):
-        doc = pymupdf.open(stream=bytes(path_or_bytes), filetype="pdf")
-    else:
-        doc = pymupdf.open(path_or_bytes)
-    full = ""
-    for i, page in enumerate(doc):
-        t = page.get_text("text")
-        full += f"\n---PAGE {i+1}---\n" + t
-
-    # Perbaikan khas PDF rekening koran:
-    #  a) saldo "107,797,474,633.0\n0" -> "107,797,474,633.00"
-    full = full.replace(".0\n0", ".00")
-    #  b) nominal terpotong di ganti halaman "7,834,992,528.\n" -> "...528.00"
-    full = re.sub(r"(\d,\d{3}\.)\n", r"\g<1>00\n", full)
-
-    # Saldo awal (Ledger Balance) dan saldo akhir (angka terakhir di file)
-    m = re.search(r"Ledger Balance:\s*([\d,\.]+)", full)
-    ledger = float(m.group(1).replace(",", "")) if m else 0.0
-    all_amounts = re.findall(r"\d{1,3}(?:,\d{3})+\.\d{2}", full)
-    ending = float(all_amounts[-1].replace(",", "")) if all_amounts else 0.0
-    # Total Debet / Credit di footer (urutan teks: debet, credit, count, count, ending)
-    footer_idx = full.rfind("Ending Balance")
-    footer_nums = re.findall(r"\d{1,3}(?:,\d{3})+\.\d{2}", full[footer_idx:footer_idx + 2000])
-    total_debet = float(footer_nums[0].replace(",", "")) if len(footer_nums) > 0 else 0.0
-    total_credit = float(footer_nums[1].replace(",", "")) if len(footer_nums) > 1 else 0.0
-
-    pat = re.compile(r"(\d{2}/\d{2}/\d{4} \d{2}\.\d{2}\.\d{2})\s+(\d{2}/\d{2}/\d{4} \d{2}\.\d{2}\.\d{2})")
-    splits = list(pat.finditer(full))
-    txns = []
-    for idx, mm in enumerate(splits):
-        start = mm.start()
-        end = splits[idx + 1].start() if idx + 1 < len(splits) else len(full)
-        chunk = full[start:end]
-        posting = mm.group(1)
-        dk_match = None
-        for dm in re.finditer(r"\n([DK])\n", chunk):
-            dk_match = dm
-        if not dk_match:
-            continue
-        dk = dk_match.group(1)
-        before = chunk[:dk_match.start()]
-        after = chunk[dk_match.end():]
-        amounts = re.findall(r"(\d{1,3}(?:,\d{3})+\.\d{2})", before)
-        bal_m = re.search(r"(\d{1,3}(?:,\d{3})+\.\d{2})", after)
-        bal = float(bal_m.group(1).replace(",", "")) if bal_m else None
-        if idx == len(splits) - 1:
-            bal = ending  # saldo baris terakhir tidak tercetak, pakai Ending Balance
-        desc = before
-        desc = re.sub(r"^\d{2}/\d{2}/\d{4} \d{2}\.\d{2}\.\d{2}\s+\d{2}/\d{2}/\d{4} \d{2}\.\d{2}\.\d{2}\s*", "", desc, count=1)
-        desc = re.sub(r"(\d{1,3}(?:,\d{3})+\.\d{2}\s*)+$", "", desc).strip()
-        desc = re.sub(r"\s+0\.00$", "", desc)  # sisa artefak "0.00" dari kolom Amount
-        desc_clean = " ".join(desc.split())
-        if desc_clean == "RTGS KE | PT TRINUSA MINING":
-            desc_clean = "RTGS KE | PT TRINUSA MINING SERVICES"  # terpotong ganti halaman
-        amt = max([float(a.replace(",", "")) for a in amounts]) if amounts else 0.0
-        amt_int = int(round(amt))
-        journal_m = re.search(r"\b(\d{6})\b", after)
-        journal = journal_m.group(1) if journal_m else ""
-        if "SENAYAN" in after:
-            branch = "SENAYAN"
-        elif "DUMMY" in after:
-            branch = "DUMMY BRANCH RTGS"
-        elif "INTERNAL" in after:
-            branch = "INTERNAL BRANCH"
+    # Pakai PyMuPDF kalau ada, kalau tidak ada pakai pypdf (lebih ringan untuk Streamlit Cloud)
+    if HAS_PYMUPDF:
+        if isinstance(path_or_bytes, (bytes, bytearray)):
+            doc = pymupdf.open(stream=bytes(path_or_bytes), filetype="pdf")
         else:
-            branch = "TBS"
-        d = datetime.strptime(posting[:10], "%d/%m/%Y").date()
-        signed = amt_int if dk == "K" else -amt_int
-        txns.append({
-            "no": idx + 1, "date": d, "datetime": posting,
-            "desc": desc_clean, "amount": amt_int, "dk": dk,
-            "signed": signed, "balance": bal,
-            "journal": journal, "branch": branch,
-        })
-    return txns, ledger, ending, total_debet, total_credit
-
+            doc = pymupdf.open(path_or_bytes)
+        full = ""
+        for i, page in enumerate(doc):
+            t = page.get_text("text")
+            full += f"\n---PAGE {i+1}---\n" + t
+    else:
+        import io
+        if isinstance(path_or_bytes, (bytes, bytearray)):
+            reader = PdfReader(io.BytesIO(bytes(path_or_bytes)))
+        else:
+            with open(path_or_bytes, "rb") as fh:
+                reader = PdfReader(io.BytesIO(fh.read()))
+        full = ""
+        for i, page in enumerate(reader.pages):
+            t = page.extract_text() or ""
+            full += f"\n---PAGE {i+1}---\n" + t
 
 # ------------------------------------------------------- parsing Histori Bank
 def parse_histori_bank(path_or_bytes):
