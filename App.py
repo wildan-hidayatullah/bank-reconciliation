@@ -4,45 +4,12 @@ Semua logika ada di file ini, tidak perlu file rekonsiliasi.py terpisah.
 Jalankan: python -m streamlit run app.py
 """
 
-"""
-Core Rekonsiliasi Bank Trinusa Group - dipakai versi CLI dan Web
-Sistem Rekonsiliasi Bank Trinusa Group — Rekening Koran (PDF) vs Histori Bank Accurate (Excel)
-
-Cara pakai:
-    python rekonsiliasi_bank.py --bank "rekening_koran.pdf" \
-        --book "histori_bank.xlsx" \
-        --output "Hasil_Rekonsiliasi.xlsx"
-
-Dependensi: PyMuPDF (fitz), openpyxl
-    pip install PyMuPDF openpyxl
-
-Logika pencocokan (berurutan) - V2 FIX ADMIN GABUNGAN:
-  0. GROUPED_FEE : DIJALANKAN PALING DULUAN supaya fee tidak dicuri EXACT.
-                   1 baris BIAYA ADMIN BANK / ADMIN BANK di buku = jumlah
-                   seluruh / sebagian biaya bank di tanggal yang sama.
-                   - Buku dikenali fleksibel: ket mengandung kata ADMIN
-                     (BIAYA ADMIN BANK, ADMIN BANK, BIAYA ADMIN REKENING, dll)
-                     bukan lagi harus persis == "ADMIN BANK".
-                   - Bank dikenali fleksibel: BY TRX apa pun (BIFAST 2.500,
-                     ATM PRIMA 6.500, ATM BERSAMA 6.500, dll), BIAYA ADM REK,
-                     dan RTGS fee 30.000. BY KLIRING sengaja TIDAK masuk
-                     grouped karena biasanya punya baris admin sendiri.
-                   - Cari subset fee yang jumlahnya sama dengan admin buku,
-                     bukan harus semua fee di tanggal itu. Jadi kalau di
-                     tanggal yang sama ada 1 grouped + 1 single, tetap ketemu.
-  1. EXACT      : nominal (dibulatkan ke rupiah) + tanggal sama persis
-                   (dijalankan setelah GROUPED, dari sisa bank yang belum terpakai)
-  2. SPLIT_1_TO_N: 1 baris buku = 2 s/d 4 baris bank di tanggal yang sama
-                   yang jumlahnya sama (mis. BIAYA SEWA 65 jt = 7,5 jt + 50 jt
-                   + 7,5 jt, atau Pengembalian Dana 39 M = 15 M + 24 M)
-  3. NEAR_MISS   : nominal sama + tanggal sama, selisih <= Rp 100
-                   (pembulatan / salah input sen). Tetap dicocokkan
-                   tapi selisihnya dicatat di sheet Selisih_Kecil.
-  4. Sisa       : masuk Belum_Cocok untuk ditelusur manual.
-"""
+# Core Rekonsiliasi Bank Trinusa Group - dipakai versi CLI dan Web
+# Logika: GROUPED_FEE dulu, lalu EXACT, SPLIT_1_TO_N, NEAR_MISS, sisa ke Belum_Cocok.
+# Detail lengkap ada di README / komentar fungsi reconcile.
 import argparse
 import re
-from datetime import datetime
+from datetime import datetime, date
 from collections import defaultdict, deque
 import itertools
 
@@ -61,30 +28,8 @@ from openpyxl.utils import get_column_letter
 
 
 # ---------------------------------------------------------------- parsing Rekening Koran
-def parse_bni_pdf(path_or_bytes):
-    # Terima path file atau bytes (untuk upload web)
-    # Pakai PyMuPDF kalau ada, kalau tidak ada pakai pypdf (lebih ringan untuk Streamlit Cloud)
-    if HAS_PYMUPDF:
-        if isinstance(path_or_bytes, (bytes, bytearray)):
-            doc = pymupdf.open(stream=bytes(path_or_bytes), filetype="pdf")
-        else:
-            doc = pymupdf.open(path_or_bytes)
-        full = ""
-        for i, page in enumerate(doc):
-            t = page.get_text("text")
-            full += f"\n---PAGE {i+1}---\n" + t
-    else:
-        import io
-        if isinstance(path_or_bytes, (bytes, bytearray)):
-            reader = PdfReader(io.BytesIO(bytes(path_or_bytes)))
-        else:
-            with open(path_or_bytes, "rb") as fh:
-                reader = PdfReader(io.BytesIO(fh.read()))
-        full = ""
-        for i, page in enumerate(reader.pages):
-            t = page.extract_text() or ""
-            full += f"\n---PAGE {i+1}---\n" + t
-
+def parse_bni_text(full):
+    # Parser BNI dari full text (dipakai dispatcher multi-bank)
     # Perbaikan khas PDF rekening koran:
     #  a) saldo "107,797,474,633.0\n0" -> "107,797,474,633.00"
     full = full.replace(".0\n0", ".00")
@@ -118,15 +63,15 @@ def parse_bni_pdf(path_or_bytes):
         dk = dk_match.group(1)
         before = chunk[:dk_match.start()]
         after = chunk[dk_match.end():]
-        amounts = re.findall(r"(\d{1,3}(?:,\d{3})+\.\d{2})", before)
-        bal_m = re.search(r"(\d{1,3}(?:,\d{3})+\.\d{2})", after)
+        amounts = re.findall(r"(\d{1,3}(?:,\d{3})+\.\d{1,2})", before)
+        bal_m = re.search(r"(\d{1,3}(?:,\d{3})+\.\d{1,2})", after)
         bal = float(bal_m.group(1).replace(",", "")) if bal_m else None
         if idx == len(splits) - 1:
             bal = ending  # saldo baris terakhir tidak tercetak, pakai Ending Balance
         desc = before
         desc = re.sub(r"^\d{2}/\d{2}/\d{4} \d{2}\.\d{2}\.\d{2}\s+\d{2}/\d{2}/\d{4} \d{2}\.\d{2}\.\d{2}\s*", "", desc, count=1)
-        desc = re.sub(r"(\d{1,3}(?:,\d{3})+\.\d{2}\s*)+$", "", desc).strip()
-        desc = re.sub(r"\s+0\.00$", "", desc)  # sisa artefak "0.00" dari kolom Amount
+        desc = re.sub(r"(\d{1,3}(?:,\d{3})+\.\d{1,2}\s*)+$", "", desc).strip()
+        desc = re.sub(r"\s+0\.00?$", "", desc)  # sisa artefak "0.00" / "0.0" dari kolom Amount
         desc_clean = " ".join(desc.split())
         if desc_clean == "RTGS KE | PT TRINUSA MINING":
             desc_clean = "RTGS KE | PT TRINUSA MINING SERVICES"  # terpotong ganti halaman
@@ -152,6 +97,173 @@ def parse_bni_pdf(path_or_bytes):
         })
     return txns, ledger, ending, total_debet, total_credit
 
+
+def parse_bni_pdf(path_or_bytes):
+    # Kompatibilitas lama: baca PDF lalu panggil parse_bni_text
+    full = _get_pdf_text(path_or_bytes)
+    return parse_bni_text(full)
+
+
+
+
+# ------------------------------------------------------- parsing Mandiri & BCA
+MONTH_ID = {"JANUARI":1,"FEBRUARI":2,"MARET":3,"APRIL":4,"MEI":5,"JUNI":6,"JULI":7,"AGUSTUS":8,"SEPTEMBER":9,"OKTOBER":10,"NOVEMBER":11,"DESEMBER":12}
+
+def _get_pdf_text(path_or_bytes):
+    # Helper: ambil full text pakai PyMuPDF kalau ada, kalau tidak pakai pypdf
+    if HAS_PYMUPDF:
+        if isinstance(path_or_bytes, (bytes, bytearray)):
+            doc = pymupdf.open(stream=bytes(path_or_bytes), filetype="pdf")
+        else:
+            doc = pymupdf.open(path_or_bytes)
+        full = ""
+        for i, page in enumerate(doc):
+            t = page.get_text("text")
+            full += f"\n---PAGE {i+1}---\n" + t
+        return full
+    else:
+        import io
+        if isinstance(path_or_bytes, (bytes, bytearray)):
+            reader = PdfReader(io.BytesIO(bytes(path_or_bytes)))
+        else:
+            with open(path_or_bytes, "rb") as fh:
+                reader = PdfReader(io.BytesIO(fh.read()))
+        full = ""
+        for i, page in enumerate(reader.pages):
+            t = page.extract_text() or ""
+            full += f"\n---PAGE {i+1}---\n" + t
+        return full
+
+def parse_mandiri_text(full):
+    m_open = re.search(r"Opening Balance.*?([\d,]+\.\d{2})", full, re.DOTALL)
+    ledger = float(m_open.group(1).replace(",","")) if m_open else 0.0
+    m_close = re.search(r"Closing Balance.*?([\d,]+\.\d{2})", full, re.DOTALL)
+    ending = float(m_close.group(1).replace(",","")) if m_close else 0.0
+    date_pat = re.compile(r"(\d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4}),\s*\n?\s*(\d{2}:\d{2}:\d{2})")
+    matches = list(date_pat.finditer(full))
+    txns=[]
+    for idx, m in enumerate(matches):
+        start = m.start()
+        end = matches[idx+1].start() if idx+1 < len(matches) else len(full)
+        block = full[start:end]
+        for cut in ["For further questions", "Page "]:
+            pos = block.find(cut)
+            if pos>50:
+                block = block[:pos]
+                break
+        triples = list(re.finditer(r"([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s+([\d,]+\.\d{2})", block))
+        if not triples:
+            continue
+        tm = triples[-1]
+        debit = float(tm.group(1).replace(",",""))
+        credit = float(tm.group(2).replace(",",""))
+        bal = float(tm.group(3).replace(",",""))
+        amt = credit if credit>0 else debit
+        dk = "K" if credit>0 else "D"
+        signed = amt if dk=="K" else -amt
+        before = block[:tm.start()]
+        before = re.sub(r"^\d{2} \w{3} \d{4},?\s*\n?\s*\d{2}:\d{2}:\d{2}", "", before, flags=re.MULTILINE)
+        lines=[]
+        for ln in before.splitlines():
+            s=ln.strip()
+            if not s: continue
+            if s.startswith("Posting Date"): continue
+            if s.startswith("Reference No"): continue
+            if re.fullmatch(r"[-\d,\.]+", s): continue
+            if re.fullmatch(r"\d+", s): continue
+            if s in ["02","991"]: continue
+            lines.append(s)
+        lines = [l for l in lines if re.search(r"[A-Za-z]", l)]
+        desc = " ".join(lines)
+        desc = re.sub(r"\s+", " ", desc).strip()
+        # Bersihkan prefix DR ... KE ... dan tanda "-" di depan/belakang
+        desc = re.sub(r"^DR\s+\d+\s+KE\s+(\d+\s+)?", "", desc)
+        desc = desc.strip().lstrip("- ").rstrip("- ").strip()
+        if "Transaction Fee" in desc and not desc.startswith("Transaction Fee"):
+            desc = "Transaction Fee - " + desc.replace("Transaction Fee","").strip()
+            desc = re.sub(r"\s+", " ", desc).strip()
+        d_str = m.group(1)
+        t_str = m.group(2)
+        try:
+            dt = datetime.strptime(f"{d_str} {t_str}", "%d %b %Y %H:%M:%S")
+        except:
+            continue
+        d = dt.date()
+        posting = dt.strftime("%d/%m/%Y %H.%M.%S")
+        txns.append({"no": len(txns)+1, "date": d, "datetime": posting, "desc": desc, "amount": int(round(amt)), "dk": dk, "signed": int(round(signed)), "balance": int(round(bal)), "journal": desc[:60], "branch": "MANDIRI"})
+    total_debet = sum(t["amount"] for t in txns if t["dk"]=="D")
+    total_credit = sum(t["amount"] for t in txns if t["dk"]=="K")
+    return txns, ledger, ending, total_debet, total_credit
+
+def parse_bca_text(full):
+    m_per = re.search(r"PERIODE\s*:\s*([A-Z]+)\s+(\d{4})", full)
+    year = int(m_per.group(2)) if m_per else 2026
+    m_open = re.search(r"SALDO AWAL\s+([\d,]+\.\d{2})", full)
+    opening = float(m_open.group(1).replace(",","")) if m_open else 0.0
+    m_close = re.search(r"SALDO AKHIR\s*:\s*([\d,]+\.\d{2})", full)
+    ending = float(m_close.group(1).replace(",","")) if m_close else 0.0
+    date_pat = re.compile(r"(?m)^(\d{2}/\d{2})\s+")
+    matches = list(date_pat.finditer(full))
+    txns=[]
+    running = opening
+    for idx, m in enumerate(matches):
+        start = m.start()
+        end = matches[idx+1].start() if idx+1 < len(matches) else len(full)
+        block = full[start:end]
+        for cut in ["Bersambung ke halaman", "REKENING GIRO", "SALDO AWAL", "MUTASI CR", "MUTASI DB", "SALDO AKHIR"]:
+            pos = block.find(cut)
+            if pos!=-1 and pos>20:
+                block = block[:pos]
+                break
+        block = block.replace("---PAGE", "")
+        ddmm = m.group(1)
+        dd, mm = int(ddmm[:2]), int(ddmm[3:5])
+        try:
+            d = date(year, mm, dd)
+        except:
+            continue
+        amt_iter = list(re.finditer(r"([\d,]+\.\d{2})\s*(DB)?", block))
+        if not amt_iter:
+            continue
+        if "SALDO AWAL" in block[:30]:  # hanya transaksi SALDO AWAL, bukan summary di akhir blok PAJAK
+            continue
+        mutasi = float(amt_iter[0].group(1).replace(",",""))
+        mutasi_db = amt_iter[0].group(2)
+        saldo = float(amt_iter[1].group(1).replace(",","")) if len(amt_iter)>=2 else None
+        dk = "D" if mutasi_db else "K"
+        signed = -mutasi if dk=="D" else mutasi
+        if saldo is not None:
+            running = saldo
+            bal = saldo
+        else:
+            running = running + signed
+            bal = running
+        desc_raw = block
+        desc_raw = re.sub(r"^\d{2}/\d{2}\s+", "", desc_raw, count=1)
+        desc_raw = re.sub(r"([\d,]+\.\d{2})\s*(DB)?", " ", desc_raw)
+        desc_raw = re.sub(r"\b\d{4}\b", " ", desc_raw)
+        desc_raw = desc_raw.replace("Bersambung ke halaman berikut","").replace("REKENING GIRO","")
+        desc = re.sub(r"\s+", " ", desc_raw).strip()
+        posting = d.strftime("%d/%m/%Y 00.00.00")
+        txns.append({"no": len(txns)+1, "date": d, "datetime": posting, "desc": desc, "amount": int(round(mutasi)), "dk": dk, "signed": int(round(signed)), "balance": int(round(bal)), "journal": desc[:60], "branch": "BCA"})
+    total_debet = sum(t["amount"] for t in txns if t["dk"]=="D")
+    total_credit = sum(t["amount"] for t in txns if t["dk"]=="K")
+    return txns, opening, ending, total_debet, total_credit
+
+def parse_bank_pdf(path_or_bytes):
+    """Deteksi bank otomatis dari isi PDF, lalu pakai parser yang sesuai. Return + nama bank."""
+    full = _get_pdf_text(path_or_bytes)
+    low = full.lower()
+    if "kopra" in low or "mandiri" in low or "opening balance" in low:
+        txns, ledger, ending, td, tc = parse_mandiri_text(full)
+        return txns, ledger, ending, td, tc, "MANDIRI"
+    if "rekening giro" in low or "no. rekening" in low or "bca" in low and "saldo awal" in low:
+        txns, opening, ending, td, tc = parse_bca_text(full)
+        return txns, opening, ending, td, tc, "BCA"
+    # Default BNI - pakai parser lama (butuh full text, jadi panggil parse_bni_text)
+    # parse_bni_pdf lama sudah baca ulang PDF, jadi di sini kita panggil versi text-nya
+    txns, ledger, ending, td, tc = parse_bni_text(full)
+    return txns, ledger, ending, td, tc, "BNI"
 
 # ------------------------------------------------------- parsing Histori Bank
 def parse_histori_bank(path_or_bytes):
@@ -208,14 +320,30 @@ def parse_histori_bank(path_or_bytes):
 def is_bank_fee(b):
     """Apakah baris koran ini biaya bank?"""
     desc = (b["desc"] or "").upper().strip()
-    # BY TRX apa pun: BIFAST, ATM PRIMA, ATM BERSAMA, dll
+    # BNI - BY TRX apa pun: BIFAST, ATM PRIMA, ATM BERSAMA, dll
     if desc.startswith("BY TRX"):
         return True
-    # BIAYA ADM REK (admin rekening bulanan)
-    if desc.startswith("BIAYA ADM"):
+    # BNI / BCA / Mandiri - BIAYA ADM REK, BIAYA ADM, BIAYA ADMIN, dll
+    if "BIAYA ADM" in desc or "BIAYA ADMIN" in desc:
         return True
-    # Fee RTGS 30.000: desc sama dengan transfer RTGS pokoknya, bedakan dari nominal
+    # Mandiri - Transaction Fee per transfer (desc diawali Transaction Fee)
+    if desc.startswith("TRANSACTION FEE"):
+        return True
+    # Mandiri PIM - Transfer Fee per transfer (desc diawali Transfer Fee, mis. "Transfer Fee Transfer Fee 99102")
+    # Aman: transfer pokok Mandiri desc-nya diawali MCM / Pembelian / Petty Cash / dll,
+    # bukan diawali Transfer Fee, jadi tidak ikut ke sini.
+    if desc.startswith("TRANSFER FEE"):
+        return True
+    if desc.startswith("ADMIN FEE") or desc.startswith("FEE ADMIN"):
+        return True
+    # BNI - Fee RTGS 30.000: desc sama dengan transfer RTGS pokoknya, bedakan dari nominal
     if desc.startswith("RTGS KE") and b["amount"] == 30000:
+        return True
+    # Mandiri PIM - Fee BI-FAST 2.500 yang desc-nya hanya nomor referensi,
+    # mis. "20261002BMRIIDJA010O9" tanpa label Transfer Fee (labelnya hilang di ekstraksi PDF).
+    # Ciri: desc satu token referensi, mengandung BMRIIDJA, nominal kecil 2.500.
+    # Transfer pokok yang desc-nya juga referensi (mis. UBP...) nominalnya jutaan, jadi tidak ikut.
+    if b["amount"] == 2500 and re.match(r"^\d+BMRIIDJA", desc):
         return True
     # Sengaja TIDAK termasuk BY KLIRING di sini: kliring biasanya punya
     # baris BIAYA ADMIN BANK sendiri (-8.700) dan dicocokkan lewat EXACT.
@@ -226,25 +354,40 @@ def is_admin_book(ket):
     """Apakah baris buku ini admin bank? Fleksibel, tidak harus persis 'ADMIN BANK'."""
     k = (ket or "").upper()
     # BIAYA ADMIN BANK, ADMIN BANK, BIAYA ADMIN REKENING, ADMIN REKENING, dll
-    return "ADMIN" in k
+    if "ADMIN" in k:
+        return True
+    # Variasi tanpa kata ADMIN: BIAYA BANK, BIAYA ADM, BIAYA TRANSFER, TRANSACTION FEE
+    if "BIAYA ADM" in k:
+        return True
+    if "BIAYA BANK" in k:
+        return True
+    if "BIAYA TRANSFER" in k:
+        return True
+    if "TRANSACTION FEE" in k:
+        return True
+    return False
 
 
 def _find_fee_subset(fees, target, bank):
     """Cari subset fee (len >= 2) yang jumlah signed-nya == target. Return list atau None."""
     if len(fees) < 2:
         return None
-    # 1) Coba semua fee dulu (kasus paling umum)
+    # 1) Coba semua fee dulu (kasus paling umum: admin gabungan = semua fee hari itu)
     if sum(bank[i]["signed"] for i in fees) == target:
         return list(fees)
-    # 2) Coba subset: dari besar ke kecil supaya grouped besar ketemu duluan
-    # Batasi supaya tidak meledak kalau fee di tanggal itu sangat banyak
-    if len(fees) > 18:
-        return None
-    # Coba kombinasi dari yang hampir semua fee sampai 2 fee
-    for k in range(len(fees) - 1, 1, -1):
-        for combo in itertools.combinations(fees, k):
-            if sum(bank[i]["signed"] for i in combo) == target:
-                return list(combo)
+    # 2) Subset via DP (tidak meledak walau fee >18, mis. BNI banyak BY TRX per tanggal)
+    # dp: sum -> list idx yang membentuk sum itu (pilih yang paling banyak fee dulu agar grouped besar menang)
+    dp = {0: []}
+    for i in fees:
+        s = bank[i]["signed"]
+        # Snapshot agar satu fee tidak dipakai 2x dalam iterasi yang sama
+        for cur_sum, cur_list in list(dp.items()):
+            new_sum = cur_sum + s
+            new_list = cur_list + [i]
+            if new_sum not in dp or len(new_list) > len(dp[new_sum]):
+                dp[new_sum] = new_list
+    if target in dp and len(dp[target]) >= 2:
+        return list(dp[target])
     return None
 
 
@@ -292,7 +435,10 @@ def reconcile(bank, book, tolerance=100):
             book_match[j] = ([i], "EXACT", 0)
             bank_used.add(i)
 
-    # 2. SPLIT 1 buku = 2 s/d 4 bank (tanggal sama, jumlah sama)
+    # 2. SPLIT 1 buku = 2 s/d 30+ bank (tanggal sama, jumlah sama) via DP
+    # Kasus jurnal gabungan: 1 buku = banyak bank, mis. PERPUTARAN DANA 10 M = 25x SETOR TUNAI,
+    # atau PEMBAYARAN 4 ROSTER = 3-4x TRF 1.500.000. Brute force kombinasi 2-4 tidak cukup
+    # dan mentok kalau cands >22. DP + filter tanda (hanya bank searah dengan buku) membuatnya kuat.
     remaining_bank = [i for i in range(len(bank)) if i not in bank_used]
     bank_by_date = defaultdict(list)
     for i in remaining_bank:
@@ -300,26 +446,47 @@ def reconcile(bank, book, tolerance=100):
     for j, bk in enumerate(book):
         if j in book_match:
             continue
-        cands = bank_by_date.get(bk["date"], [])
+        cands_all = bank_by_date.get(bk["date"], [])
+        if len(cands_all) < 2:
+            continue
+        # Hanya bank searah: buku keluar (-) hanya dicari dari bank keluar (-), begitu juga masuk.
+        # Ini memotong cands dari puluhan jadi segelintir untuk roster, dan memisahkan
+        # SETOR TUNAI (masuk) dari TRF keluar di tanggal yang sama.
+        if bk["signed"] > 0:
+            cands = [i for i in cands_all if bank[i]["signed"] > 0]
+        elif bk["signed"] < 0:
+            cands = [i for i in cands_all if bank[i]["signed"] < 0]
+        else:
+            continue
         if len(cands) < 2:
             continue
         found = None
-        found_k = 0
-        # Coba 2 dulu, lalu 3, lalu 4
-        for k in (2, 3, 4):
-            if len(cands) < k:
-                break
-            # Batasi kombinasi supaya tidak berat kalau cands sangat banyak
-            if len(cands) > 22 and k >= 3:
-                break
-            for combo in itertools.combinations(cands, k):
-                if sum(bank[i]["signed"] for i in combo) == bk["signed"]:
-                    found = list(combo)
-                    found_k = k
+        # 2a) Kalau jumlah semua bank searah hari itu == buku, langsung ambil semua.
+        # Ini kasus paling umum untuk PERPUTARAN DANA: semua SETOR TUNAI hari itu = 1 buku.
+        if sum(bank[i]["signed"] for i in cands) == bk["signed"]:
+            found = list(cands)
+        else:
+            # 2b) DP subset sum: dp[sum] = list idx yang membentuk sum itu.
+            # Simpan subset terbesar per sum agar jurnal gabungan besar menang.
+            dp = {0: []}
+            for i in cands:
+                s = bank[i]["signed"]
+                for cur_sum, cur_list in list(dp.items()):
+                    ns = cur_sum + s
+                    nl = cur_list + [i]
+                    if ns not in dp or len(nl) > len(dp[ns]):
+                        dp[ns] = nl
+                    # Batasi memori kalau tanggal itu sangat ramai (mis. >200k sum)
+                    if len(dp) > 300000:
+                        break
+                if len(dp) > 300000:
                     break
-            if found:
-                break
+                # Kalau target sudah ketemu dengan subset yang besar, bisa berhenti lebih awal
+                # tidak perlu, DP sudah cukup cepat untuk cands <= 40.
+            if bk["signed"] in dp and len(dp[bk["signed"]]) >= 2:
+                found = list(dp[bk["signed"]])
         if found:
+            found_k = len(found)
             book_match[j] = (found, f"SPLIT_1_TO_{found_k}", 0)
             for i in found:
                 bank_used.add(i)
@@ -389,9 +556,8 @@ def export_excel(path_out, bank, book, book_match, book_unmatched, bank_unmatche
     ws.sheet_properties.pageSetUpPr.fitToPage = True
     ws["A1"] = "REKONSILIASI BANK TRINUSA GROUP"
     ws["A1"].font = TITLE_FONT
-    _periode = f"{min(b['date'] for b in bank)} s/d {max(b['date'] for b in bank)}" if bank else "Periode: -"
-    ws["A2"] = f"Periode: {_periode}  |  Dibuat dari: Rekening Koran (PDF) vs Histori Bank Accurate (Excel)"
-    ws["A2"].font = Font(italic=True, size=9, color="555555")
+    # Tidak ada teks lagi di atas / di sekitar judul. Periode tetap tercatat di bawah via tabel,
+    # tapi baris subtitle A2 dihapus agar judul jadi baris paling atas yang bersih.
     ws.column_dimensions["A"].width = 42
     ws.column_dimensions["B"].width = 26
     ws.column_dimensions["C"].width = 26
@@ -412,9 +578,9 @@ def export_excel(path_out, bank, book, book_match, book_unmatched, bank_unmatche
         ("Total Mutasi Keluar (Debet Bank / Kredit Buku)", sum(-b["signed"] for b in bank if b["signed"] < 0), sum(-b["signed"] for b in book if b["signed"] < 0), ""),
         ("Saldo Akhir", bank_end, book_end, ending_diff),
     ]
-    r = 4
+    r = 3
     for label, a, b, c in rows:
-        ws.cell(row=r, column=1, value=label).font = SUB_FONT if r == 4 else Font(size=10)
+        ws.cell(row=r, column=1, value=label).font = SUB_FONT if r == 3 else Font(size=10)
         ws.cell(row=r, column=2, value=a)
         ws.cell(row=r, column=3, value=b)
         ws.cell(row=r, column=4, value=c)
@@ -422,7 +588,7 @@ def export_excel(path_out, bank, book, book_match, book_unmatched, bank_unmatche
             if isinstance(ws.cell(row=r, column=col).value, (int, float)):
                 ws.cell(row=r, column=col).number_format = MONEY
         r += 1
-    style_header(ws, 4, 4)
+    style_header(ws, 3, 4)
 
     ws.cell(row=r + 1, column=1, value="HASIL PENCOCOKAN").font = SUB_FONT
     hasil = [
@@ -545,23 +711,40 @@ def export_excel(path_out, bank, book, book_match, book_unmatched, bank_unmatche
 
     # ---- Belum_Cocok
     ws5 = wb.create_sheet("Belum_Cocok")
-    ws5.append(["Sumber", "Tanggal", "Keterangan", "Nominal", "No. Trans / Journal"])
-    style_header(ws5, 1, 5)
+    ws5.append(["Sumber", "Tanggal", "Keterangan", "Pembayaran / Penerimaan", "Nominal", "No. Trans / Journal"])
+    style_header(ws5, 1, 6)
     ws5.freeze_panes = "A2"
     for j in book_unmatched:
         bk = book[j]
-        ws5.append(["BUKU", bk["date"], bk["ket"], bk["signed"], bk["no_trans"]])
+        tipe = (bk.get("tipe") or "").strip()
+        # Buku: pakai Tipe dari Histori Bank. Jurnal Umum tidak ada Pembayaran/Penerimaan,
+        # jadi tentukan dari arah nominal: keluar (-) = Pembayaran, masuk (+) = Penerimaan.
+        if "Penerimaan" in tipe:
+            jenis = "Penerimaan"
+        elif "Pembayaran" in tipe:
+            jenis = "Pembayaran"
+        else:
+            jenis = "Pembayaran" if bk["signed"] < 0 else "Penerimaan" if bk["signed"] > 0 else ""
+        ws5.append(["BUKU", bk["date"], bk["ket"], jenis, bk["signed"], bk["no_trans"]])
     for i in bank_unmatched:
         b = bank[i]
-        ws5.append(["BANK", b["date"], b["desc"], b["signed"], b["journal"]])
+        # Koran: Debet / keluar (-) = Pembayaran, Kredit / masuk (+) = Penerimaan.
+        # Pakai D/K dulu supaya baris nominal 0 (artefak parsing) tetap kebaca arahnya.
+        if (b.get("dk") or "") == "D":
+            jenis = "Pembayaran"
+        elif (b.get("dk") or "") == "K":
+            jenis = "Penerimaan"
+        else:
+            jenis = "Pembayaran" if b["signed"] < 0 else "Penerimaan" if b["signed"] > 0 else ""
+        ws5.append(["BANK", b["date"], b["desc"], jenis, b["signed"], b["journal"]])
     if not book_unmatched and not bank_unmatched:
-        ws5.append(["—", "", "Nihil — semua baris sudah cocok.", "", ""])
+        ws5.append(["—", "", "Nihil — semua baris sudah cocok.", "", "", ""])
     for row in ws5.iter_rows(min_row=2):
         for c in row:
             c.border = BORDER
         row[1].number_format = "DD-MMM-YYYY"
-        row[3].number_format = MONEY
-    for i, w in enumerate([10, 13, 60, 20, 22], start=1):
+        row[4].number_format = MONEY
+    for i, w in enumerate([10, 13, 60, 22, 20, 22], start=1):
         ws5.column_dimensions[get_column_letter(i)].width = w
 
     wb.save(path_out)
@@ -571,9 +754,9 @@ def export_excel(path_out, bank, book, book_match, book_unmatched, bank_unmatche
 def run_rekonsiliasi(pdf_bytes, excel_bytes, tolerance=100):
     """Versi web: input bytes, output (excel_bytes_io, stats, preview_dict)"""
     import io
-    bank, bank_open, bank_end, _, _ = parse_bni_pdf(pdf_bytes)
+    bank, bank_open, bank_end, _, _, bank_name = parse_bank_pdf(pdf_bytes)
     if not bank:
-        raise ValueError("PDF terbaca 0 transaksi. Parser pypdf tidak cocok dengan format koran ini, pakai PyMuPDF. Pastikan requirements.txt berisi PyMuPDF lalu Reboot.")
+        raise ValueError("PDF terbaca 0 transaksi. Pastikan file adalah rekening koran BNI / Mandiri / BCA dan tidak ter-password / hasil scan.")
     book, book_open = parse_histori_bank(excel_bytes)
     if not book:
         raise ValueError("Excel terbaca 0 transaksi. Pastikan file adalah export Histori Bank Accurate dan kolomnya sama.")
@@ -588,6 +771,7 @@ def run_rekonsiliasi(pdf_bytes, excel_bytes, tolerance=100):
     n_split = sum(1 for v in book_match.values() if v[1].startswith("SPLIT_"))
     n_near = sum(1 for v in book_match.values() if v[1].startswith("NEAR_MISS"))
     stats = {
+        "bank_name": bank_name,
         "bank_rows": len(bank),
         "book_rows": len(book),
         "matched_book": len(book_match),
@@ -603,6 +787,7 @@ def run_rekonsiliasi(pdf_bytes, excel_bytes, tolerance=100):
         "n_near": n_near,
     }
     preview = {
+        "bank_name": bank_name,
         "bank": bank,
         "book": book,
         "book_match": book_match,
@@ -617,8 +802,15 @@ import streamlit as st
 import pandas as pd
 
 st.set_page_config(page_title="Rekonsiliasi Bank Trinusa Group", layout="wide")
+st.markdown(
+    '<p style="font-size:12px; color:#888888; margin-bottom:0; margin-top:0;">'
+    'Hosted on <a href="https://github.com/wildan-hidayatullah/bank-reconciliation" '
+    'target="_blank" style="color:#888888; text-decoration:underline;">'
+    'https://github.com/wildan-hidayatullah/bank-reconciliation</a></p>',
+    unsafe_allow_html=True,
+)
 st.title("REKONSILIASI BANK TRINUSA GROUP")
-st.caption("Upload Rekening Koran (PDF) dan Histori Bank Accurate (Excel), lalu download hasil rekonsiliasinya.")
+st.caption("Upload Rekening Koran (PDF) - BNI / Mandiri / BCA, terdeteksi otomatis - dan Histori Bank Accurate (Excel), lalu download hasil rekonsiliasinya.")
 
 col1, col2 = st.columns(2)
 with col1:
@@ -635,10 +827,10 @@ if st.button("Proses Rekonsiliasi", type="primary", disabled=(pdf_file is None o
             out, stats, preview = run_rekonsiliasi(pdf_file.getvalue(), excel_file.getvalue(), tolerance=int(tolerance))
         except Exception as e:
             st.error(f"Gagal memproses: {e}")
-            st.info("Cek format file: PDF harus rekening koran, Excel harus export Histori Bank Accurate dengan kolom yang sama.")
+            st.info("Cek format file: PDF harus rekening koran BNI / Mandiri / BCA, Excel harus export Histori Bank Accurate dengan kolom yang sama.")
             st.stop()
 
-    st.success("Selesai!")
+    st.success(f"Selesai! Bank terdeteksi: {stats.get('bank_name', '-')}")
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Baris Buku Cocok", f"{stats['matched_book']} / {stats['book_rows']}")
     c2.metric("GROUPED_FEE (Admin Gabungan)", stats['n_group'])
@@ -680,6 +872,8 @@ if st.button("Proses Rekonsiliasi", type="primary", disabled=(pdf_file is None o
 st.divider()
 st.markdown("""
 **Cara pakai:** Upload 2 file di atas, klik Proses, lalu download hasilnya.
-**Logika:** GROUPED_FEE dulu (BIAYA ADMIN BANK gabungan per tanggal) → EXACT → SPLIT 1 ke 2 s/d 4 → NEAR_MISS ≤ toleransi.
+**Bank:** BNI / Mandiri / BCA terdeteksi otomatis dari isi PDF.\n**Logika:** GROUPED_FEE dulu (BIAYA ADMIN BANK gabungan per tanggal) → EXACT → SPLIT 1 ke 2 s/d 4 → NEAR_MISS ≤ toleransi.
 **Catatan:** File tidak disimpan di server. Hanya diproses di memori selama sesi berjalan.
+
+Hosted on Github by Wildan Hidayatullah
 """)
